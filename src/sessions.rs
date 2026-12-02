@@ -16,10 +16,18 @@ pub struct Session {
     pub created_ts: i64,
     pub activity_ts: i64,
     pub activity_str: String,
+    /// Directory the session was started in (`session_path`).
+    pub path: String,
+    /// The session's `@tad-group` user option; empty when unset.
+    pub group_tag: String,
+    /// Sidebar group (see `session_group`). Empty until the dashboard
+    /// assigns it: resolving it may run `git`, which completion output
+    /// has no use for.
+    pub group: String,
 }
 
 const FMT: &str =
-    "#{session_name}\t#{session_windows}\t#{session_attached}\t#{W:#{?window_active,#{window_name}#,#{pane_current_path},}}\t#{session_created}\t#{session_activity}\t#{t/p:session_activity}";
+    "#{session_name}\t#{session_windows}\t#{session_attached}\t#{W:#{?window_active,#{window_name}#,#{pane_current_path},}}\t#{session_created}\t#{session_activity}\t#{t/p:session_activity}\t#{session_path}\t#{@tad-group}";
 
 pub fn list() -> Result<Vec<Session>> {
     let out = tmux::run(["list-sessions", "-F", FMT])?;
@@ -28,8 +36,8 @@ pub fn list() -> Result<Vec<Session>> {
     }
     let mut sessions = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let parts: Vec<&str> = line.splitn(7, '\t').collect();
-        if parts.len() < 7 {
+        let parts: Vec<&str> = line.splitn(9, '\t').collect();
+        if parts.len() < 9 {
             continue;
         }
         let active = parts[3];
@@ -46,6 +54,9 @@ pub fn list() -> Result<Vec<Session>> {
             created_ts: parts[4].parse().unwrap_or(0),
             activity_ts: parts[5].parse().unwrap_or(0),
             activity_str: parts[6].to_string(),
+            path: parts[7].to_string(),
+            group_tag: parts[8].to_string(),
+            group: String::new(),
         });
     }
     Ok(sessions)

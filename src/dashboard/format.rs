@@ -169,11 +169,12 @@ fn format_session_row(data: &AppData, name: &str, theme: &Theme, width: u16) -> 
     } else {
         ("○ ", theme.muted)
     };
-    let left_cols = dot.chars().count() + name.chars().count();
+    let shown = name_in_group(name, &s.group);
+    let left_cols = dot.chars().count() + shown.chars().count();
     let left = vec![
         Span::styled(dot, Style::default().fg(dot_color)),
         Span::styled(
-            name.to_string(),
+            shown.to_string(),
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
@@ -186,6 +187,27 @@ fn format_session_row(data: &AppData, name: &str, theme: &Theme, width: u16) -> 
         Style::default().fg(theme.muted),
         width,
     )
+}
+
+/// A session's name as shown under its group header: a leading
+/// `[group] ` naming that same group only repeats the header, so it is
+/// dropped (`[fwteam] lem test` → `lem test` under `fwteam`). Anything
+/// else, including a prefix naming another group, is kept.
+pub(super) fn name_in_group<'a>(name: &'a str, group: &str) -> &'a str {
+    name.strip_prefix('[')
+        .and_then(|rest| rest.strip_prefix(group))
+        .and_then(|rest| rest.strip_prefix("] "))
+        .filter(|rest| !rest.trim().is_empty())
+        .unwrap_or(name)
+}
+
+/// Session group header: muted `group · N`.
+fn format_session_group_header(data: &AppData, group: &str, theme: &Theme) -> Line<'static> {
+    let n = data.sessions.iter().filter(|s| s.group == group).count();
+    Line::from(Span::styled(
+        format!("{group} · {n}"),
+        Style::default().fg(theme.muted),
+    ))
 }
 
 /// `session:window_name` — the identity a `PinnedPane::label` carries.
@@ -343,6 +365,7 @@ pub(super) fn format_row(
             format_section_header(data, *section, theme, width as usize)
         }
         RowKind::Session(name) => format_session_row(data, name, theme, width),
+        RowKind::SessionGroupHeader(group) => format_session_group_header(data, group, theme),
         RowKind::Agent(target) => format_agent_row(data, target, theme, tick, pins),
         RowKind::AgentGroupHeader(session) => format_agent_group_header(data, session, theme),
     };
@@ -450,6 +473,21 @@ mod tests {
     use crate::dashboard::PinnedPane;
     use std::path::PathBuf;
     use std::time::SystemTime;
+
+    #[test]
+    fn name_in_group_drops_only_its_own_group_prefix() {
+        assert_eq!(name_in_group("[fwteam] lem test", "fwteam"), "lem test");
+        // Another group's prefix is information, not repetition.
+        assert_eq!(
+            name_in_group("[pcp-agents] 1", "pcp-agent-ui"),
+            "[pcp-agents] 1"
+        );
+        assert_eq!(name_in_group("71", "other"), "71");
+        // Never strip down to nothing.
+        assert_eq!(name_in_group("[fwteam] ", "fwteam"), "[fwteam] ");
+        // `[fw]` must not match group `f`.
+        assert_eq!(name_in_group("[fw] x", "f"), "[fw] x");
+    }
 
     fn mk_blocked_agent(target: &str, session: &str) -> crate::agents::Agent {
         crate::agents::Agent {

@@ -12,6 +12,7 @@ mod install;
 mod notify;
 mod proc_util;
 mod provider;
+mod session_group;
 mod sessions;
 mod snooze;
 mod theme;

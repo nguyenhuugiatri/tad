@@ -205,13 +205,13 @@ fn kind_for_selection(section: rows::Section, item: &str) -> rows::RowKind {
 }
 
 /// The inverse of `kind_for_selection` — what would we persist for this
-/// row? `None` for `AgentGroupHeader`, which is never a cursor position.
+/// row? `None` for group headers, which are never a cursor position.
 fn selection_key(kind: &rows::RowKind) -> Option<(rows::Section, String)> {
     match kind {
         rows::RowKind::SectionHeader(s) => Some((*s, String::new())),
         rows::RowKind::Session(n) => Some((rows::Section::Sessions, n.clone())),
         rows::RowKind::Agent(t) => Some((rows::Section::Agents, t.clone())),
-        rows::RowKind::AgentGroupHeader(_) => None,
+        rows::RowKind::SessionGroupHeader(_) | rows::RowKind::AgentGroupHeader(_) => None,
     }
 }
 
@@ -371,6 +371,9 @@ impl AppData {
     fn load() -> Self {
         let mut sessions = sessions::list().unwrap_or_default();
         sessions.sort_by(|a, b| b.activity_ts.cmp(&a.activity_ts));
+        for s in &mut sessions {
+            s.group = crate::session_group::group_of(&s.group_tag, &s.path);
+        }
         let doc = config::load().unwrap_or_default();
         let mut groups: Vec<(String, config::Group)> = doc
             .groups
@@ -745,7 +748,9 @@ impl App {
         let kind = row.kind.clone();
         let name = match &kind {
             rows::RowKind::Session(n) | rows::RowKind::Agent(n) => n.clone(),
-            rows::RowKind::SectionHeader(_) | rows::RowKind::AgentGroupHeader(_) => {
+            rows::RowKind::SectionHeader(_)
+            | rows::RowKind::SessionGroupHeader(_)
+            | rows::RowKind::AgentGroupHeader(_) => {
                 return no_selection();
             }
         };
@@ -758,7 +763,9 @@ impl App {
                 rows::RowKind::Agent(_) => {
                     preview::preview_agent(&self.data, &name, &self.theme, size)
                 }
-                rows::RowKind::SectionHeader(_) | rows::RowKind::AgentGroupHeader(_) => {
+                rows::RowKind::SectionHeader(_)
+                | rows::RowKind::SessionGroupHeader(_)
+                | rows::RowKind::AgentGroupHeader(_) => {
                     unreachable!("handled above")
                 }
             };
@@ -933,6 +940,9 @@ pub(super) mod testutil {
             created_ts: 0,
             activity_ts: 0,
             activity_str: "1m".into(),
+            path: "/repo".into(),
+            group_tag: String::new(),
+            group: "repo".into(),
         }
     }
 

@@ -50,6 +50,8 @@ pub(crate) enum RowKind {
     SectionHeader(Section),
     /// Session name.
     Session(String),
+    /// Group of sessions (see `session_group`); NOT cursor-selectable.
+    SessionGroupHeader(String),
     /// tmux session grouping agents; NOT cursor-selectable.
     AgentGroupHeader(String),
     /// Agent target `session:win.pane`.
@@ -59,13 +61,23 @@ pub(crate) enum RowKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Row {
     pub(super) kind: RowKind,
-    /// Cursor can land here. True for everything except AgentGroupHeader.
+    /// Cursor can land here. True for everything except group headers.
     pub(super) selectable: bool,
 }
 
 impl Row {
     fn new(kind: RowKind, selectable: bool) -> Self {
         Row { kind, selectable }
+    }
+}
+
+impl RowKind {
+    /// Group headers label the rows below them; the cursor skips them.
+    pub(super) fn is_group_header(&self) -> bool {
+        matches!(
+            self,
+            RowKind::SessionGroupHeader(_) | RowKind::AgentGroupHeader(_)
+        )
     }
 }
 
@@ -92,6 +104,32 @@ fn agents_by_session(data: &super::AppData) -> Vec<(String, Vec<&Agent>)> {
         agents.sort_by_key(|a| std::cmp::Reverse(a.last_activity));
     }
     by_session
+}
+
+/// Row kinds for the Sessions section: a `SessionGroupHeader` per group,
+/// then its sessions. Groups come in order of their most recently active
+/// session (`data.sessions` is sorted most-recent-first), sessions keep
+/// that order within a group. A filter matches the session name or its
+/// group, and groups left with no match drop out. Headers stay while
+/// filtering: the sidebar shows names without their `[group] ` prefix,
+/// so the header is what tells same-named sessions apart.
+fn session_rows(data: &super::AppData, filter_lower: &str) -> Vec<RowKind> {
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for s in &data.sessions {
+        if !matches(&s.name, filter_lower) && !matches(&s.group, filter_lower) {
+            continue;
+        }
+        match groups.iter_mut().find(|(g, _)| *g == s.group) {
+            Some((_, names)) => names.push(&s.name),
+            None => groups.push((&s.group, vec![&s.name])),
+        }
+    }
+    let mut out = Vec::new();
+    for (group, names) in groups {
+        out.push(RowKind::SessionGroupHeader(group.to_string()));
+        out.extend(names.into_iter().map(|n| RowKind::Session(n.to_string())));
+    }
+    out
 }
 
 /// Row kinds for the Agents section. Unfiltered: grouped presentation
@@ -141,12 +179,7 @@ pub(super) fn build_rows(
         rows.push(Row::new(RowKind::SectionHeader(section), true));
 
         let items: Vec<RowKind> = match section {
-            Section::Sessions => data
-                .sessions
-                .iter()
-                .filter(|s| matches(&s.name, &filter_lower))
-                .map(|s| RowKind::Session(s.name.clone()))
-                .collect(),
+            Section::Sessions => session_rows(data, &filter_lower),
             Section::Agents => agent_rows(data, &filter_lower, filter_active),
         };
 
@@ -158,7 +191,7 @@ pub(super) fn build_rows(
 
         if !hide {
             for kind in items {
-                let selectable = !matches!(kind, RowKind::AgentGroupHeader(_));
+                let selectable = !kind.is_group_header();
                 rows.push(Row::new(kind, selectable));
             }
         }
@@ -263,14 +296,80 @@ mod tests {
         let data = mk_data(vec![mk_session("alpha"), mk_session("beta")], vec![]);
         let rows = build_rows(&data, &HashSet::new(), "");
         let idx = section_header_index(&rows, Section::Sessions).unwrap();
-        assert_eq!(rows[idx + 1].kind, RowKind::Session("alpha".into()));
-        assert_eq!(rows[idx + 2].kind, RowKind::Session("beta".into()));
+        assert_eq!(
+            rows[idx + 1].kind,
+            RowKind::SessionGroupHeader("repo".into())
+        );
+        assert!(!rows[idx + 1].selectable);
+        assert_eq!(rows[idx + 2].kind, RowKind::Session("alpha".into()));
+        assert_eq!(rows[idx + 3].kind, RowKind::Session("beta".into()));
 
         let mut collapsed = HashSet::new();
         collapsed.insert(Section::Sessions);
         let rows = build_rows(&data, &collapsed, "");
         let idx = section_header_index(&rows, Section::Sessions).unwrap();
         assert_eq!(rows[idx + 1].kind, RowKind::SectionHeader(Section::Agents));
+    }
+
+    fn in_group(name: &str, group: &str) -> crate::sessions::Session {
+        let mut s = mk_session(name);
+        s.group = group.into();
+        s
+    }
+
+    fn session_kinds(rows: &[Row]) -> Vec<RowKind> {
+        let idx = section_header_index(rows, Section::Sessions).unwrap();
+        rows[idx + 1..]
+            .iter()
+            .take_while(|r| !matches!(r.kind, RowKind::SectionHeader(_)))
+            .map(|r| r.kind.clone())
+            .collect()
+    }
+
+    /// Sessions arrive most-recent-first; a group sits where its most
+    /// recent session would, and collects its later sessions under it.
+    #[test]
+    fn sessions_grouped_in_order_of_most_recent_session() {
+        let data = mk_data(
+            vec![
+                in_group("[fw] a", "fw"),
+                in_group("[root] b", "root"),
+                in_group("[fw] c", "fw"),
+                in_group("71", "other"),
+            ],
+            vec![],
+        );
+        let rows = build_rows(&data, &HashSet::new(), "");
+        assert_eq!(
+            session_kinds(&rows),
+            vec![
+                RowKind::SessionGroupHeader("fw".into()),
+                RowKind::Session("[fw] a".into()),
+                RowKind::Session("[fw] c".into()),
+                RowKind::SessionGroupHeader("root".into()),
+                RowKind::Session("[root] b".into()),
+                RowKind::SessionGroupHeader("other".into()),
+                RowKind::Session("71".into()),
+            ]
+        );
+    }
+
+    /// The filter also matches the group, and keeps headers so sessions
+    /// shown without their prefix still say which group they are in.
+    #[test]
+    fn filter_matches_group_and_keeps_its_header() {
+        let data = mk_data(
+            vec![in_group("ticket 1", "root"), in_group("ticket 2", "fw")],
+            vec![],
+        );
+        let rows = build_rows(&data, &HashSet::new(), "roo");
+        assert_eq!(
+            session_kinds(&rows),
+            vec![
+                RowKind::SessionGroupHeader("root".into()),
+                RowKind::Session("ticket 1".into()),
+            ]
+        );
     }
 
     #[test]
@@ -303,7 +402,12 @@ mod tests {
         let rows = build_rows(&data, &collapsed, "web");
 
         let s_idx = section_header_index(&rows, Section::Sessions).unwrap();
-        assert_eq!(rows[s_idx + 1].kind, RowKind::Session("web".into()));
+        assert_eq!(
+            rows[s_idx + 1].kind,
+            RowKind::SessionGroupHeader("repo".into())
+        );
+        assert_eq!(rows[s_idx + 2].kind, RowKind::Session("web".into()));
+        assert_ne!(rows[s_idx + 3].kind, RowKind::Session("db".into()));
 
         let a_idx = section_header_index(&rows, Section::Agents).unwrap();
         assert_eq!(rows[a_idx + 1].kind, RowKind::Agent("web:0.0".into()));
