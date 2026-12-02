@@ -107,9 +107,10 @@ fn agents_by_session(data: &super::AppData) -> Vec<(String, Vec<&Agent>)> {
 }
 
 /// Row kinds for the Sessions section: a `SessionGroupHeader` per group,
-/// then its sessions. Groups come in order of their most recently active
-/// session (`data.sessions` is sorted most-recent-first), sessions keep
-/// that order within a group. A filter matches the session name or its
+/// then its sessions. Groups are sorted by name (case-insensitive) with
+/// `other` last, so they hold their place while their sessions' activity
+/// changes every refresh. Within a group, sessions keep the
+/// most-recent-first order of `data.sessions`. A filter matches the session name or its
 /// group, and groups left with no match drop out. Headers stay while
 /// filtering: the sidebar shows names without their `[group] ` prefix,
 /// so the header is what tells same-named sessions apart.
@@ -124,6 +125,7 @@ fn session_rows(data: &super::AppData, filter_lower: &str) -> Vec<RowKind> {
             None => groups.push((&s.group, vec![&s.name])),
         }
     }
+    groups.sort_by_key(|(g, _)| (*g == crate::session_group::OTHER, g.to_lowercase()));
     let mut out = Vec::new();
     for (group, names) in groups {
         out.push(RowKind::SessionGroupHeader(group.to_string()));
@@ -326,16 +328,18 @@ mod tests {
             .collect()
     }
 
-    /// Sessions arrive most-recent-first; a group sits where its most
-    /// recent session would, and collects its later sessions under it.
+    /// Groups sort by name, case-insensitively, with `other` last — not
+    /// by activity, so they don't jump around. Sessions arrive
+    /// most-recent-first and keep that order inside their group.
     #[test]
-    fn sessions_grouped_in_order_of_most_recent_session() {
+    fn groups_sorted_by_name_other_last_sessions_by_activity() {
         let data = mk_data(
             vec![
-                in_group("[fw] a", "fw"),
+                in_group("71", "other"),
                 in_group("[root] b", "root"),
                 in_group("[fw] c", "fw"),
-                in_group("71", "other"),
+                in_group("z", "Zeta"),
+                in_group("[fw] a", "fw"),
             ],
             vec![],
         );
@@ -344,10 +348,12 @@ mod tests {
             session_kinds(&rows),
             vec![
                 RowKind::SessionGroupHeader("fw".into()),
-                RowKind::Session("[fw] a".into()),
                 RowKind::Session("[fw] c".into()),
+                RowKind::Session("[fw] a".into()),
                 RowKind::SessionGroupHeader("root".into()),
                 RowKind::Session("[root] b".into()),
+                RowKind::SessionGroupHeader("Zeta".into()),
+                RowKind::Session("z".into()),
                 RowKind::SessionGroupHeader("other".into()),
                 RowKind::Session("71".into()),
             ]
