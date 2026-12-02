@@ -4,8 +4,10 @@
 //! `git`, which is fine for one-selection-at-a-time but would be wrong
 //! per-row (hence the format.rs / preview.rs split).
 
+use ansi_to_tui::IntoText;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthChar;
 
 use crate::snooze;
 use crate::theme::Theme;
@@ -14,10 +16,26 @@ use crate::tmux;
 use super::format::{cwd_for_display, truncate};
 use super::AppData;
 
-/// How many trailing lines of the active pane the session preview shows.
-const PANE_PREVIEW_LINES: usize = 12;
+/// Fewest pane lines a preview shows, even when the header and footer
+/// already fill the preview area (the preview scrolls then).
+const MIN_PANE_PREVIEW_LINES: usize = 3;
 
-pub(super) fn preview_session(data: &AppData, name: &str, theme: &Theme) -> Vec<Line<'static>> {
+/// Inner size of the preview area, in cells. The live pane capture
+/// fills whatever rows the header and footer leave, and each captured
+/// line is cut to `cols` so a pane wider than the preview does not wrap
+/// into broken half-lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PreviewSize {
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+}
+
+pub(super) fn preview_session(
+    data: &AppData,
+    name: &str,
+    theme: &Theme,
+    size: PreviewSize,
+) -> Vec<Line<'static>> {
     // Per-pane breakdown so the preview shows what's actually running where,
     // not just a window count. We cross-reference data.agents so panes
     // hosting a claude process get a marker — the Sessions view now hints
@@ -151,30 +169,11 @@ pub(super) fn preview_session(data: &AppData, name: &str, theme: &Theme) -> Vec<
         "── active pane ───────────────".to_string(),
         Style::default().fg(theme.border),
     )));
-    let capture = tmux::run(["capture-pane", "-p", "-t", &target])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    match capture {
-        Some(text) => {
-            // Strip trailing blank lines first — a mostly-empty pane
-            // would otherwise preview as 12 blank rows.
-            let all: Vec<&str> = text.lines().collect();
-            let shown = tail_window(&all, PANE_PREVIEW_LINES);
-            if shown.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "(pane is blank)".to_string(),
-                    Style::default().fg(theme.muted),
-                )));
-            } else {
-                for l in shown {
-                    lines.push(Line::from(Span::styled(
-                        clean_capture_line(l),
-                        Style::default().fg(theme.muted),
-                    )));
-                }
-            }
-        }
+    // Footer below the capture: one blank line, then the meta lines.
+    let footer_rows = 1 + meta.lines().count();
+    let rows = pane_rows(size.rows, lines.len(), footer_rows);
+    match capture_pane(&target) {
+        Some(text) => push_capture(&mut lines, &text, rows, size.cols, theme),
         None => lines.push(Line::from(Span::styled(
             "no capture — pane gone?".to_string(),
             Style::default().fg(theme.muted),
@@ -191,7 +190,12 @@ pub(super) fn preview_session(data: &AppData, name: &str, theme: &Theme) -> Vec<
     lines
 }
 
-pub(super) fn preview_agent(data: &AppData, target: &str, theme: &Theme) -> Vec<Line<'static>> {
+pub(super) fn preview_agent(
+    data: &AppData,
+    target: &str,
+    theme: &Theme,
+    size: PreviewSize,
+) -> Vec<Line<'static>> {
     let Some(agent) = data.agents.iter().find(|a| a.target == target) else {
         return vec![Line::from(Span::styled(
             "agent gone — refresh",
@@ -248,31 +252,15 @@ pub(super) fn preview_agent(data: &AppData, target: &str, theme: &Theme) -> Vec<
     // (`session:window.pane`) is unique by construction. Falls back to
     // the metadata card so the pane is never bare when capture fails
     // (e.g. the pane vanished between scan and render).
-    let capture = tmux::run(["capture-pane", "-p", "-t", &agent.target])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    match capture {
+    match capture_pane(&agent.target) {
         Some(text) => {
             lines.push(Line::from(Span::styled(
                 "── pane ──────────────────────".to_string(),
                 Style::default().fg(theme.border),
             )));
-            let all: Vec<&str> = text.lines().collect();
-            let shown = tail_window(&all, PANE_PREVIEW_LINES);
-            if shown.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "(pane is blank)".to_string(),
-                    Style::default().fg(theme.muted),
-                )));
-            } else {
-                for l in shown {
-                    lines.push(Line::from(Span::styled(
-                        clean_capture_line(l),
-                        Style::default().fg(theme.fg),
-                    )));
-                }
-            }
+            // Footer below the capture: blank line + key hints.
+            let rows = pane_rows(size.rows, lines.len(), 2);
+            push_capture(&mut lines, &text, rows, size.cols, theme);
         }
         None => push_metadata_card(&mut lines, agent, "no capture — pane gone?", theme),
     }
@@ -285,25 +273,114 @@ pub(super) fn preview_agent(data: &AppData, target: &str, theme: &Theme) -> Vec<
     lines
 }
 
-/// Make one line of `capture-pane -p` output safe for ratatui.
-/// capture-pane strips colours but returns the pane's cells verbatim:
-/// real tabs survive (ratatui renders them as garbage — expand to
-/// spaces) and other control chars (\r, \x08, \x07, …) are dropped.
-fn clean_capture_line(l: &str) -> String {
-    l.replace('\t', "    ")
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect()
+/// The visible screen of `target`'s pane, with its colours (`-e`).
+fn capture_pane(target: &str) -> Option<String> {
+    tmux::run(["capture-pane", "-p", "-e", "-t", target])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-/// Trailing window of a `capture-pane` dump: trims trailing blank
-/// lines first (a mostly-empty pane would otherwise preview as `max`
-/// blank rows), then keeps at most `max` of what's left. Pure so it's
-/// testable without a real tmux pane.
-fn tail_window<'a>(all: &'a [&'a str], max: usize) -> &'a [&'a str] {
+/// Rows left for the pane capture once `used` header rows and
+/// `footer` rows are placed in a preview `total` rows tall.
+fn pane_rows(total: usize, used: usize, footer: usize) -> usize {
+    total
+        .saturating_sub(used + footer)
+        .max(MIN_PANE_PREVIEW_LINES)
+}
+
+/// Append the last `rows` non-blank-trailing lines of a `capture-pane
+/// -e` dump to `lines`, keeping the pane's colours and cutting each line
+/// to `cols` cells. Text the pane leaves uncoloured gets `theme.fg`.
+fn push_capture(
+    lines: &mut Vec<Line<'static>>,
+    text: &str,
+    rows: usize,
+    cols: usize,
+    theme: &Theme,
+) {
+    let shown = capture_lines(text, rows, cols);
+    if shown.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "(pane is blank)".to_string(),
+            Style::default().fg(theme.muted),
+        )));
+        return;
+    }
+    let base = Style::default().fg(theme.fg);
+    lines.extend(shown.into_iter().map(|l| l.style(base)));
+}
+
+/// Parse a `capture-pane -e` dump into styled lines: the trailing
+/// window of at most `rows` lines (see `tail_window`), each made safe
+/// for ratatui and cut to `cols` cells. Pure so it's testable without a
+/// real tmux pane.
+fn capture_lines(text: &str, rows: usize, cols: usize) -> Vec<Line<'static>> {
+    let parsed = text
+        .as_bytes()
+        .into_text()
+        .unwrap_or_else(|_| ratatui::text::Text::raw(text.to_string()));
+    let all: Vec<Line<'static>> = parsed
+        .lines
+        .into_iter()
+        .map(|l| fit_width(clean_capture_line(l), cols))
+        .collect();
+    tail_window(&all, rows).to_vec()
+}
+
+/// Make one captured line safe for ratatui. capture-pane returns the
+/// pane's cells verbatim: real tabs survive (ratatui renders them as
+/// garbage — expand to spaces) and other control chars (\r, \x08,
+/// \x07, …) are dropped.
+fn clean_capture_line(line: Line<'static>) -> Line<'static> {
+    let spans = line
+        .spans
+        .into_iter()
+        .map(|s| {
+            let content: String = s
+                .content
+                .replace('\t', "    ")
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            Span::styled(content, s.style)
+        })
+        .collect::<Vec<_>>();
+    Line::from(spans).style(line.style)
+}
+
+/// Cut `line` to at most `cols` display cells, keeping span styles.
+/// A pane wider than the preview would otherwise wrap every long line
+/// (full-width rules especially) into a full row plus a stray stub.
+fn fit_width(line: Line<'static>, cols: usize) -> Line<'static> {
+    let mut left = cols;
+    let mut spans = Vec::with_capacity(line.spans.len());
+    for s in line.spans {
+        if left == 0 {
+            break;
+        }
+        let mut content = String::new();
+        for c in s.content.chars() {
+            let w = c.width().unwrap_or(0);
+            if w > left {
+                left = 0;
+                break;
+            }
+            left -= w;
+            content.push(c);
+        }
+        spans.push(Span::styled(content, s.style));
+    }
+    Line::from(spans).style(line.style)
+}
+
+/// Trailing window of a capture: trims trailing blank lines first (a
+/// mostly-empty pane would otherwise preview as `max` blank rows), then
+/// keeps at most `max` of what's left.
+fn tail_window<'a>(all: &'a [Line<'static>], max: usize) -> &'a [Line<'static>] {
     let end = all
         .iter()
-        .rposition(|l| !l.trim().is_empty())
+        .rposition(|l| l.spans.iter().any(|s| !s.content.trim().is_empty()))
         .map(|i| i + 1)
         .unwrap_or(0);
     &all[end.saturating_sub(max)..end]
@@ -371,33 +448,84 @@ mod tests {
         // Early-return path — no agent found, so preview_agent never
         // reaches the pane-capture code and stays tmux-free.
         let data = mk_data(vec![], vec![]);
-        let text = lines_text(&preview_agent(&data, "nope:0.0", &theme()));
+        let text = lines_text(&preview_agent(
+            &data,
+            "nope:0.0",
+            &theme(),
+            PreviewSize::default(),
+        ));
         assert!(text.contains("gone"));
     }
 
     // preview_agent's live-pane body (like preview_session's) shells out
     // to tmux and can't be exercised in a hermetic test. Its two extracted
-    // pure pieces — the tail-window trim and the metadata fallback card —
-    // are tested directly below instead.
+    // pure pieces — capture parsing (tail window, width cut, colours),
+    // the row budget and the metadata fallback card — are tested
+    // directly below instead.
+
+    fn captured(text: &str, rows: usize, cols: usize) -> String {
+        lines_text(&capture_lines(text, rows, cols))
+    }
 
     #[test]
-    fn tail_window_trims_trailing_blanks_before_capping() {
-        let all = ["one", "two", "three", "", ""];
-        // Trailing blanks are dropped first, then capped to `max` — a
+    fn capture_trims_trailing_blanks_before_capping() {
+        // Trailing blanks are dropped first, then capped to `rows` — a
         // mostly-empty pane must not preview as rows of blank lines.
-        assert_eq!(tail_window(&all, 2), ["two", "three"]);
+        assert_eq!(captured("one\ntwo\nthree\n\n\n", 2, 80), "two\nthree");
     }
 
     #[test]
-    fn tail_window_keeps_everything_under_the_cap() {
-        let all = ["only one line"];
-        assert_eq!(tail_window(&all, 12), ["only one line"]);
+    fn capture_keeps_everything_under_the_cap() {
+        assert_eq!(captured("only one line\n", 12, 80), "only one line");
     }
 
     #[test]
-    fn tail_window_all_blank_is_empty() {
-        let all = ["", "  ", ""];
-        assert!(tail_window(&all, 12).is_empty());
+    fn capture_all_blank_is_empty() {
+        assert!(capture_lines("\n  \n\n", 12, 80).is_empty());
+    }
+
+    /// A line holding only escape sequences is blank on screen.
+    #[test]
+    fn capture_treats_escape_only_lines_as_blank() {
+        assert_eq!(captured("x\n\x1b[0m\n\x1b[31m  \x1b[0m\n", 12, 80), "x");
+    }
+
+    #[test]
+    fn capture_keeps_pane_colours() {
+        let lines = capture_lines("\x1b[31mred\x1b[0m plain\n", 12, 80);
+        let red = lines[0]
+            .spans
+            .iter()
+            .find(|s| s.content == "red")
+            .expect("red span");
+        assert_eq!(red.style.fg, Some(ratatui::style::Color::Red));
+    }
+
+    /// A pane wider than the preview is cut, not wrapped: wrapping
+    /// turns each full-width rule into a full row plus a stray stub.
+    #[test]
+    fn capture_cuts_lines_to_preview_width() {
+        assert_eq!(captured("abcdef\n", 12, 3), "abc");
+        assert_eq!(captured("\x1b[31mab\x1b[32mcd\x1b[0m\n", 12, 3), "abc");
+    }
+
+    /// Width is counted in cells: a wide char that would straddle the
+    /// edge is dropped rather than overflowing it.
+    #[test]
+    fn capture_cut_counts_wide_chars_as_two_cells() {
+        assert_eq!(captured("ắđ漢字\n", 12, 3), "ắđ");
+        assert_eq!(captured("ắđ漢字\n", 12, 4), "ắđ漢");
+    }
+
+    #[test]
+    fn pane_rows_fill_what_header_and_footer_leave() {
+        assert_eq!(pane_rows(40, 10, 3), 27);
+    }
+
+    #[test]
+    fn pane_rows_never_drop_below_the_floor() {
+        assert_eq!(pane_rows(10, 10, 3), MIN_PANE_PREVIEW_LINES);
+        assert_eq!(pane_rows(0, 0, 0), MIN_PANE_PREVIEW_LINES);
     }
 
     #[test]
@@ -417,16 +545,16 @@ mod tests {
     /// expanded to spaces, not kept.
     #[test]
     fn capture_line_expands_tabs_to_spaces() {
-        assert_eq!(clean_capture_line("a\tb"), "a    b");
+        assert_eq!(captured("a\tb\n", 12, 80), "a    b");
     }
 
     #[test]
     fn capture_line_strips_other_control_chars() {
-        assert_eq!(clean_capture_line("a\rb\x08c\x07d"), "abcd");
+        assert_eq!(captured("a\rb\x08c\x07d\n", 12, 80), "abcd");
     }
 
     #[test]
     fn capture_line_passes_plain_text_through() {
-        assert_eq!(clean_capture_line("plain · text"), "plain · text");
+        assert_eq!(captured("plain · text\n", 12, 80), "plain · text");
     }
 }

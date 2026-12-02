@@ -162,7 +162,14 @@ pub(super) fn execute(app: &mut App, action: Action) {
             }
         }
         Action::ScrollPreview(delta) => {
-            let max = app.preview_lines().len() as u16;
+            // Same size the last frame rendered with, so this hits the cache.
+            let size = app
+                .preview_cache
+                .key
+                .as_ref()
+                .map(|k| k.2)
+                .unwrap_or_default();
+            let max = app.preview_lines(size).len() as u16;
             let new = if delta < 0 {
                 app.preview_scroll
                     .saturating_sub(delta.unsigned_abs() as u16)

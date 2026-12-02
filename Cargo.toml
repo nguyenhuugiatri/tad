@@ -23,6 +23,8 @@ crossterm = "0.28"
 owo-colors = "4"
 inquire = "0.7"
 libc = "0.2"
+ansi-to-tui = "7"
+unicode-width = "0.2"
 
 [profile.release]
 strip = true

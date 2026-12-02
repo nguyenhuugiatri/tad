@@ -335,8 +335,13 @@ fn render_preview(f: &mut Frame, area: Rect, app: &mut App) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(app.theme.border))
         .title(" preview ");
+    let inner = block.inner(area);
+    let size = super::preview::PreviewSize {
+        rows: inner.height as usize,
+        cols: inner.width as usize,
+    };
     let scroll = app.preview_scroll;
-    let para = Paragraph::new(app.preview_lines())
+    let para = Paragraph::new(app.preview_lines(size))
         .block(block)
         .wrap(Wrap { trim: false })
         .scroll((scroll, 0));

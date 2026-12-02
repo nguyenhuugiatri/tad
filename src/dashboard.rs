@@ -176,7 +176,7 @@ impl TextInput {
 /// every other frame hits.
 #[derive(Default)]
 pub(super) struct PreviewCache {
-    pub(super) key: Option<(rows::RowKind, u64)>,
+    pub(super) key: Option<(rows::RowKind, u64, preview::PreviewSize)>,
     pub(super) lines: Vec<Line<'static>>,
 }
 
@@ -732,7 +732,7 @@ impl App {
     /// Preview lines for the current selection, via the single-entry
     /// cache. Builders only run on a cache miss (selection moved or
     /// the data refreshed).
-    pub(super) fn preview_lines(&mut self) -> Vec<Line<'static>> {
+    pub(super) fn preview_lines(&mut self, size: preview::PreviewSize) -> Vec<Line<'static>> {
         let no_selection = || {
             vec![Line::from(Span::styled(
                 "no selection",
@@ -749,13 +749,15 @@ impl App {
                 return no_selection();
             }
         };
-        let key = (kind.clone(), self.refresh_generation);
+        let key = (kind.clone(), self.refresh_generation, size);
         if self.preview_cache.key.as_ref() != Some(&key) {
             let lines = match &kind {
                 rows::RowKind::Session(_) => {
-                    preview::preview_session(&self.data, &name, &self.theme)
+                    preview::preview_session(&self.data, &name, &self.theme, size)
                 }
-                rows::RowKind::Agent(_) => preview::preview_agent(&self.data, &name, &self.theme),
+                rows::RowKind::Agent(_) => {
+                    preview::preview_agent(&self.data, &name, &self.theme, size)
+                }
                 rows::RowKind::SectionHeader(_) | rows::RowKind::AgentGroupHeader(_) => {
                     unreachable!("handled above")
                 }
@@ -994,6 +996,7 @@ pub(super) mod testutil {
 
 #[cfg(test)]
 mod tests {
+    use super::preview::PreviewSize;
     use super::testutil::mk_data;
     use super::*;
     use rows::{RowKind, Section};
@@ -1131,18 +1134,35 @@ mod tests {
         // caching without a real tmux server.
         let mut app = testutil::mk_app(mk_data(vec![], vec![testutil::mk_agent("s:0.0", "s", 1)]));
         app.cursor = rows::index_of(&app.rows, &RowKind::Agent("s:0.0".into())).unwrap();
-        let first = format!("{:?}", app.preview_lines());
+        let first = format!("{:?}", app.preview_lines(PreviewSize::default()));
         assert!(first.contains('w'), "metadata card echoes window name");
         // Mutate underlying data WITHOUT bumping the generation — the
         // cache must serve the stale lines (that's the point: no
         // rebuild per frame).
         app.data.agents[0].window_name = "renamed-window".to_string();
-        let cached = format!("{:?}", app.preview_lines());
+        let cached = format!("{:?}", app.preview_lines(PreviewSize::default()));
         assert_eq!(first, cached);
         // What refresh() does each ~1.5s tick:
         app.refresh_generation = app.refresh_generation.wrapping_add(1);
-        let rebuilt = format!("{:?}", app.preview_lines());
+        let rebuilt = format!("{:?}", app.preview_lines(PreviewSize::default()));
         assert_ne!(cached, rebuilt);
+        assert!(rebuilt.contains("renamed-window"));
+    }
+
+    #[test]
+    fn preview_cache_misses_on_resize() {
+        // The pane capture fills the preview's height, so a resized
+        // preview must rebuild rather than serve the old row budget.
+        let mut app = testutil::mk_app(mk_data(vec![], vec![testutil::mk_agent("s:0.0", "s", 1)]));
+        app.cursor = rows::index_of(&app.rows, &RowKind::Agent("s:0.0".into())).unwrap();
+        let small = PreviewSize { rows: 10, cols: 40 };
+        let big = PreviewSize {
+            rows: 40,
+            cols: 120,
+        };
+        let _ = app.preview_lines(small);
+        app.data.agents[0].window_name = "renamed-window".to_string();
+        let rebuilt = format!("{:?}", app.preview_lines(big));
         assert!(rebuilt.contains("renamed-window"));
     }
 
@@ -1156,9 +1176,9 @@ mod tests {
             ],
         ));
         app.cursor = rows::index_of(&app.rows, &RowKind::Agent("s1:0.0".into())).unwrap();
-        let first = format!("{:?}", app.preview_lines());
+        let first = format!("{:?}", app.preview_lines(PreviewSize::default()));
         app.cursor = rows::index_of(&app.rows, &RowKind::Agent("s2:0.0".into())).unwrap();
-        let second = format!("{:?}", app.preview_lines());
+        let second = format!("{:?}", app.preview_lines(PreviewSize::default()));
         assert_ne!(first, second);
         assert!(second.contains("s2:0.0"));
     }
@@ -1168,7 +1188,7 @@ mod tests {
         // Wholly empty data: the cursor sits on a SectionHeader row,
         // which isn't a "selection" for the preview pane.
         let mut app = testutil::mk_app(mk_data(vec![], vec![]));
-        let lines = format!("{:?}", app.preview_lines());
+        let lines = format!("{:?}", app.preview_lines(PreviewSize::default()));
         assert!(lines.contains("no selection"));
     }
 
